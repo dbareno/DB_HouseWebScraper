@@ -1,0 +1,67 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Evita despliegues simultáneos sobre la misma máquina.
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Run backend tests
+    runs-on: self-hosted
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build CI image
+        shell: bash
+        run: docker build -t housewatcher-api:ci ./backend
+
+      # Monta las pruebas como volumen para no incluirlas en la imagen de producción.
+      - name: Run pytest inside the CI image
+        shell: bash
+        run: >
+          docker run --rm
+          -v "${{ github.workspace }}/backend/tests:/app/tests"
+          -v "${{ github.workspace }}/backend/pytest.ini:/app/pytest.ini"
+          housewatcher-api:ci
+          python -m pytest -v
+
+  deploy:
+    name: Deploy with Docker Compose
+    runs-on: self-hosted
+    needs: test
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and start services
+        shell: bash
+        run: docker compose up -d --build
+
+      # Espera hasta 2 minutos a que el healthcheck del contenedor reporte healthy.
+      - name: Verify API health
+        shell: bash
+        run: |
+          for i in $(seq 1 12); do
+            status=$(docker inspect --format='{{.State.Health.Status}}' housewatcher-api 2>/dev/null || echo "starting")
+            if [ "$status" = "healthy" ]; then
+              echo "API is healthy"
+              exit 0
+            fi
+            echo "Attempt $i/12 - status: $status"
+            sleep 10
+          done
+          echo "API failed to become healthy"
+          docker compose logs api
+          exit 1
+
+      # Libera espacio eliminando imágenes huérfanas de despliegues anteriores.
+      - name: Prune dangling images
+        shell: bash
+        run: docker image prune -f
